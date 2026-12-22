@@ -11,7 +11,7 @@
   "provider_inventory_sha256": "b2e0b562ff809295e26241435a2fa8bbd4b0a954bace2f9c76f56d8580042e40",
   "provider_release_tag": "v1.89.0",
   "schema": "cxascode.platform_api_monitor.v1",
-  "swagger_checked_at": "2026-12-22T22:15:34Z",
+  "swagger_checked_at": "2026-12-22T22:19:17Z",
   "swagger_last_modified": "Tue, 08 Dec 2026 04:14:10 GMT",
   "swagger_sha256": "e9e0567567823238ee91105a59f27b1479a00c7564ff13e5d1dfae92f4359a6a",
   "swagger_source_url": "https://s3.dualstack.us-east-1.amazonaws.com/inin-prod-api/us-east-1/public-api-v2/swagger-schema/publicapi-v2-latest.json"
