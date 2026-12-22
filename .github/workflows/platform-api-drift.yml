@@ -1,0 +1,173 @@
+name: API Early Warning
+
+on:
+  schedule:
+    # 14:00 UTC — morning US / afternoon EU
+    - cron: "0 14 * * *"
+  workflow_dispatch:
+    inputs:
+      refresh_baseline:
+        description: Accept current Platform API contracts as the new baseline
+        type: boolean
+        required: false
+        default: false
+      force_analysis:
+        description: Run contract analysis even when swagger/provider hashes are unchanged
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  PROVIDER_REPO: MyPureCloud/terraform-provider-genesyscloud
+
+jobs:
+  drift-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout apiearlywarning
+        uses: actions/checkout@v7
+
+      - name: Resolve latest provider release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG=$(gh api "repos/${PROVIDER_REPO}/releases/latest" --jq .tag_name)
+          if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
+            echo "Failed to resolve latest provider release tag."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Latest provider release: $TAG"
+
+      - name: Decide whether provider source fetch is needed
+        id: provider_gate
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.release.outputs.tag }}"
+          STATE="data/monitor_state.json"
+          if [ ! -f "$STATE" ]; then
+            echo "fetch=true" >> "$GITHUB_OUTPUT"
+            echo "No monitor state yet; will fetch provider release source."
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.refresh_baseline }}" = "true" ]; then
+            echo "fetch=true" >> "$GITHUB_OUTPUT"
+            echo "Baseline refresh requested; will fetch provider release source."
+            exit 0
+          fi
+          STORED=$(jq -r .provider_release_tag "$STATE")
+          if [ "$STORED" = "$TAG" ]; then
+            echo "fetch=false" >> "$GITHUB_OUTPUT"
+            echo "Provider release still $TAG; skipping tarball fetch."
+          else
+            echo "fetch=true" >> "$GITHUB_OUTPUT"
+            echo "Provider release changed ($STORED -> $TAG); will fetch tarball."
+          fi
+
+      - name: Fetch provider release tarball
+        if: steps.provider_gate.outputs.fetch == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.release.outputs.tag }}"
+          mkdir -p provider
+          gh release download "$TAG" \
+            --repo "$PROVIDER_REPO" \
+            --archive tar.gz \
+            --dir /tmp/provider-dl
+          TAR=$(find /tmp/provider-dl -name '*.tar.gz' | head -n1)
+          tar -xzf "$TAR" -C provider --strip-components=1
+
+      - name: Daily monitor (swagger zip + hash gates + drift)
+        id: check
+        if: github.event_name != 'workflow_dispatch' || inputs.refresh_baseline != true
+        run: |
+          set -euo pipefail
+          STAMP=$(date -u +%Y%m%d)
+          mkdir -p artifacts reports
+          EXTRA=()
+          if [ "${{ steps.provider_gate.outputs.fetch }}" = "true" ]; then
+            EXTRA+=(--provider-dir provider)
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_analysis }}" = "true" ]; then
+            EXTRA+=(--force-analysis)
+          fi
+          python3 scripts/check_platform_api_drift.py \
+            --monitor \
+            --provider-release "${{ steps.release.outputs.tag }}" \
+            --swagger-zip "artifacts/platform-api-swagger-${STAMP}.zip" \
+            --monitor-state data/monitor_state.json \
+            --baseline data/platform_api_baseline.json \
+            --contracts-archive data/platform_api_contracts.json.gz \
+            --report reports/latest-drift.txt \
+            --auto-extend-harvest \
+            "${EXTRA[@]}"
+
+      - name: Refresh baseline (manual accept)
+        if: github.event_name == 'workflow_dispatch' && inputs.refresh_baseline == true
+        run: |
+          set -euo pipefail
+          python3 scripts/check_platform_api_drift.py \
+            --provider-dir provider \
+            --provider-release "${{ steps.release.outputs.tag }}" \
+            --write-baseline
+          python3 scripts/check_platform_api_drift.py \
+            --monitor \
+            --provider-dir provider \
+            --provider-release "${{ steps.release.outputs.tag }}" \
+            --monitor-state data/monitor_state.json \
+            --force-analysis \
+            --auto-extend-harvest
+
+      - name: Commit monitor state and baseline updates
+        if: success() && github.event_name == 'schedule'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/monitor_state.json data/platform_api_baseline.json data/platform_api_contracts.json.gz
+          if git diff --cached --quiet; then
+            echo "No state/baseline changes to commit."
+            exit 0
+          fi
+          git commit -m "chore: update Platform API monitor state [skip ci]"
+          git push
+
+      - name: Commit refreshed baseline
+        if: github.event_name == 'workflow_dispatch' && inputs.refresh_baseline == true
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/platform_api_baseline.json data/platform_api_contracts.json.gz data/monitor_state.json
+          if git diff --cached --quiet; then
+            echo "Baseline unchanged."
+            exit 0
+          fi
+          git commit -m "chore: refresh Platform API contract baseline [skip ci]"
+          git push
+
+      - name: Upload daily swagger snapshot
+        if: always() && steps.check.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: platform-api-swagger-${{ github.run_id }}
+          path: artifacts/platform-api-swagger-*.zip
+          if-no-files-found: ignore
+          retention-days: 400
+
+      - name: Upload drift report
+        if: failure() && steps.check.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: platform-api-drift-report
+          path: reports/latest-drift.txt
+          if-no-files-found: ignore
