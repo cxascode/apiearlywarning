@@ -1,5 +1,5 @@
 {
-  "captured_at": "2026-12-22T21:35:51Z",
+  "captured_at": "2026-12-22T22:19:12Z",
   "contracts_archive": "platform_api_contracts.json.gz",
   "digests": {
     "DELETE /api/v2/agentic/virtualagents/{virtualAgentId}/jobs": "f2e5a3958ca443a231387a320afeeef049676c1a9fe158d51777bb835f6ea408",
@@ -824,8 +824,18 @@
     "PUT /api/v2/webdeployments/deployments/{deploymentId}/identityresolution": "b3f237d73aebdb35561bca89ae07e894987cd623b4adb07c39661c804dd54ae0"
   },
   "endpoint_count": 820,
-  "provider_dir": "/Users/ascheble/GitHub/scheblein/terraform-provider-genesyscloud",
+  "platform_api_build_time": "2026-12-07T15:23:25Z",
+  "platform_api_build_version": 11087,
+  "platform_api_deploy_time": "2026-12-08T04:14:09Z",
+  "platform_api_health_build_time": "2026-12-07 15:23:25UTC",
+  "platform_api_health_build_version": 11087,
+  "platform_api_health_name": "public-api-v2",
+  "platform_api_implementation_version": "0.0.1-SNAPSHOT",
+  "platform_api_version_sources_agree": true,
+  "provider_dir": "provider",
   "schema": "cxascode.platform_api_baseline.v2",
+  "swagger_last_modified": "Tue, 08 Dec 2026 04:14:10 GMT",
+  "swagger_source_url": "https://s3.dualstack.us-east-1.amazonaws.com/inin-prod-api/us-east-1/public-api-v2/swagger-schema/publicapi-v2-latest.json",
   "swagger_url": "https://api.mypurecloud.com/api/v2/docs/swagger",
   "warnings": [
     "Method missing on swagger path: POST /api/v2/authorization/divisions/{divisionId}",
