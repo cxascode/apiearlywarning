@@ -6,7 +6,7 @@ Daily check that the [Genesys Cloud Platform API](https://developer.genesys.clou
 
 | Target | Speed | What we track |
 |--------|--------|----------------|
-| **Platform API swagger** | Changes often | SHA-256 of canonical `swagger.json` in `data/monitor_state.json` |
+| **Platform API swagger** | Changes often | Genesys **build version** (e.g. `11087`, same id as [Developer Center versioning](https://developer.genesys.cloud/platform/api/versioning)) plus SHA-256 of canonical `swagger.json` in `data/monitor_state.json` |
 | **CX as Code provider** | Release cadence | Latest GitHub **release** tag plus SHA-256 of all `apis.md` files in that release tarball |
 
 When **both** fingerprints match the last run, the job fetches swagger (for the daily zip artifact), writes `monitor_state.json`, and **exits success without contract analysis**.
@@ -40,7 +40,9 @@ Workflow: [`.github/workflows/platform-api-drift.yml`](.github/workflows/platfor
 | `workflow_dispatch` | Same as daily (optional **force analysis**). |
 | `workflow_dispatch` + **Refresh baseline** | Fetch latest release, rewrite baseline from live swagger, reset monitor fingerprints. |
 
-**Artifacts:** `platform-api-swagger-<run_id>` contains `platform-api-swagger-YYYYMMDD.zip` (`swagger.json` + `metadata.json` with sha256 and timestamp). Retention is 400 days for historical comparison.
+**Artifacts:** `platform-api-swagger-<run_id>` contains `platform-api-swagger-YYYYMMDD.zip` (`swagger.json` + `metadata.json` with sha256, capture time, S3 publish metadata, and `/api/v2/health/check` fields including `platform_api_implementation_version`). Retention is 400 days for historical comparison.
+
+Build versions are **not** in `swagger.json` (`info.version` is always `v2`). Each run records build **11087** from two sources and requires them to agree: S3 metadata on the swagger redirect (`x-amz-meta-pubapi-build-version`) and `Build-Version` from `GET /api/v2/health/check` (same source Genesys SDK release notes use). Historical snapshots live on S3 as `publicapi-v2-<build>.json`. When the build number changes, the drift report adds a **11087 → 11088** section, links to [Developer Center versioning](https://developer.genesys.cloud/platform/api/versioning), and verifies the prior build’s S3 object against the last recorded swagger sha256.
 
 Scheduled runs commit `data/monitor_state.json` (and baseline files when auto-extended for new `apis.md` endpoints).
 
@@ -67,7 +69,7 @@ Exit code `1` means contract drift on a consumed endpoint; `0` means no drift (i
 
 | File | Purpose |
 |------|---------|
-| `data/monitor_state.json` | Last seen swagger + provider release fingerprints |
+| `data/monitor_state.json` | Last seen swagger sha256, Genesys build version, and provider release fingerprints |
 | `data/platform_api_baseline.json` | Digest index per watched endpoint |
 | `data/platform_api_contracts.json.gz` | Normalized contracts for field-level diffs (~1 MB gzip) |
 

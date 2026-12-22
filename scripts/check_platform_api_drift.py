@@ -20,6 +20,14 @@ from pathlib import Path
 from typing import Any
 
 SWAGGER_URL = "https://api.mypurecloud.com/api/v2/docs/swagger"
+HEALTH_CHECK_URL = "https://api.mypurecloud.com/api/v2/health/check"
+S3_VERSIONED_SWAGGER_URL = (
+    "https://s3.dualstack.us-east-1.amazonaws.com/inin-prod-api/"
+    "us-east-1/public-api-v2/swagger-schema/publicapi-v2-{build}.json"
+)
+DEVELOPER_CENTER_VERSIONING_URL = (
+    "https://developer.genesys.cloud/platform/api/versioning"
+)
 HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})
 APIS_MD_RE = re.compile(
     r"^\* \[(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) (/api/v2/[^\]]+)\]",
@@ -60,25 +68,225 @@ class Endpoint:
         return f"{self.method.upper()} {self.path}"
 
 
-def fetch_swagger_bytes(url: str) -> bytes:
+@dataclass(frozen=True)
+class SwaggerProvenance:
+    """Genesys publish metadata from the S3 object behind /api/v2/docs/swagger."""
+
+    source_url: str
+    build_version: int | None
+    build_time: str | None
+    deploy_time: str | None
+    last_modified: str | None
+
+
+@dataclass(frozen=True)
+class PlatformApiHealth:
+    """Build identity from GET /api/v2/health/check (used in SDK release notes)."""
+
+    name: str | None
+    build_version: int | None
+    build_time: str | None
+    implementation_version: str | None
+
+
+def _header_get(headers: Any, name: str) -> str | None:
+    value = headers.get(name)
+    if value is None:
+        return None
+    text = value.strip()
+    return text or None
+
+
+def provenance_from_http_response(resp: Any) -> SwaggerProvenance:
+    headers = resp.headers
+    build_raw = _header_get(headers, "x-amz-meta-pubapi-build-version")
+    build_version: int | None = None
+    if build_raw is not None:
+        try:
+            build_version = int(build_raw)
+        except ValueError:
+            build_version = None
+    return SwaggerProvenance(
+        source_url=str(getattr(resp, "url", "") or ""),
+        build_version=build_version,
+        build_time=_header_get(headers, "x-amz-meta-pubapi-build-time"),
+        deploy_time=_header_get(headers, "x-amz-meta-pubapi-deploy-time"),
+        last_modified=_header_get(headers, "Last-Modified"),
+    )
+
+
+def provenance_as_dict(provenance: SwaggerProvenance) -> dict[str, Any]:
+    data: dict[str, Any] = {"swagger_source_url": provenance.source_url}
+    if provenance.build_version is not None:
+        data["platform_api_build_version"] = provenance.build_version
+    if provenance.build_time:
+        data["platform_api_build_time"] = provenance.build_time
+    if provenance.deploy_time:
+        data["platform_api_deploy_time"] = provenance.deploy_time
+    if provenance.last_modified:
+        data["swagger_last_modified"] = provenance.last_modified
+    return data
+
+
+def _parse_build_version(value: Any) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _health_field(payload: dict[str, Any], *candidates: str) -> Any:
+    for key in candidates:
+        if key in payload:
+            return payload[key]
+    normalized = {re.sub(r"[^a-z0-9]", "", k.lower()): v for k, v in payload.items()}
+    for key in candidates:
+        norm = re.sub(r"[^a-z0-9]", "", key.lower())
+        if norm in normalized:
+            return normalized[norm]
+    return None
+
+
+def fetch_platform_api_health(url: str) -> PlatformApiHealth:
+    with urllib.request.urlopen(url, timeout=60) as resp:
+        payload = json.loads(resp.read())
+    if not isinstance(payload, dict):
+        raise ValueError("health/check response is not a JSON object")
+    return PlatformApiHealth(
+        name=_health_field(payload, "name"),
+        build_version=_parse_build_version(
+            _health_field(payload, "Build-Version", "BuildVersion")
+        ),
+        build_time=_health_field(payload, "Build-Time", "BuildTime"),
+        implementation_version=_health_field(
+            payload, "Implementation-Version", "ImplementationVersion"
+        ),
+    )
+
+
+def health_as_dict(health: PlatformApiHealth) -> dict[str, Any]:
+    data: dict[str, Any] = {}
+    if health.name:
+        data["platform_api_health_name"] = health.name
+    if health.build_version is not None:
+        data["platform_api_health_build_version"] = health.build_version
+    if health.build_time:
+        data["platform_api_health_build_time"] = health.build_time
+    if health.implementation_version:
+        data["platform_api_implementation_version"] = health.implementation_version
+    return data
+
+
+def platform_api_version_sources_agree(
+    provenance: SwaggerProvenance, health: PlatformApiHealth
+) -> bool | None:
+    if provenance.build_version is None or health.build_version is None:
+        return None
+    return provenance.build_version == health.build_version
+
+
+def version_source_warnings(
+    provenance: SwaggerProvenance, health: PlatformApiHealth
+) -> list[str]:
+    warnings: list[str] = []
+    agree = platform_api_version_sources_agree(provenance, health)
+    if agree is False:
+        warnings.append(
+            "Platform API build version mismatch: "
+            f"S3 swagger metadata reports {provenance.build_version}, "
+            f"health/check reports {health.build_version}"
+        )
+    return warnings
+
+
+def prior_platform_build(prior: dict[str, Any] | None) -> int | None:
+    if not prior:
+        return None
+    return _parse_build_version(prior.get("platform_api_build_version"))
+
+
+def s3_swagger_url_for_build(build: int) -> str:
+    return S3_VERSIONED_SWAGGER_URL.format(build=build)
+
+
+def build_transition_report_lines(
+    prior: dict[str, Any] | None,
+    provenance: SwaggerProvenance,
+    health: PlatformApiHealth,
+) -> list[str]:
+    old_build = prior_platform_build(prior)
+    new_build = provenance.build_version or health.build_version
+    if old_build is None or new_build is None or old_build == new_build:
+        return []
+
+    lines: list[str] = [
+        "",
+        f"Platform API build transition: {old_build} → {new_build}",
+        f"  Developer Center compare: {DEVELOPER_CENTER_VERSIONING_URL}",
+        f"  Prior swagger object: {s3_swagger_url_for_build(old_build)}",
+    ]
+    expected_sha = str(prior.get("swagger_sha256", "") or "") if prior else ""
+    try:
+        old_bytes, _ = fetch_swagger_bytes_and_provenance(s3_swagger_url_for_build(old_build))
+        old_sha = sha256_bytes(old_bytes)
+        if expected_sha and old_sha == expected_sha:
+            lines.append(
+                f"  Verified S3 snapshot for build {old_build} matches last recorded swagger sha256."
+            )
+        elif expected_sha:
+            lines.append(
+                f"  Warning: S3 snapshot for build {old_build} sha256 differs from last monitor state "
+                "(expected if baseline was refreshed without updating state, or canonicalization changed)."
+            )
+        else:
+            lines.append(f"  Fetched S3 snapshot for build {old_build} (no prior sha256 in monitor state).")
+    except OSError as err:
+        lines.append(f"  Warning: could not fetch publicapi-v2-{old_build}.json: {err}")
+    return lines
+
+
+def fetch_swagger_bytes_and_provenance(url: str) -> tuple[bytes, SwaggerProvenance]:
     with urllib.request.urlopen(url, timeout=120) as resp:
         raw = resp.read()
+        provenance = provenance_from_http_response(resp)
     # Canonical JSON so hashes are stable across whitespace / key order from the wire.
     parsed = json.loads(raw)
-    return json.dumps(parsed, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return canonical, provenance
+
+
+def fetch_swagger_bytes(url: str) -> bytes:
+    body, _ = fetch_swagger_bytes_and_provenance(url)
+    return body
 
 
 def fetch_swagger(url: str) -> dict[str, Any]:
     return json.loads(fetch_swagger_bytes(url))
 
 
-def write_swagger_zip(path: Path, swagger_bytes: bytes, *, captured_at: str) -> None:
+def write_swagger_zip(
+    path: Path,
+    swagger_bytes: bytes,
+    *,
+    captured_at: str,
+    provenance: SwaggerProvenance | None = None,
+    health: PlatformApiHealth | None = None,
+    version_sources_agree: bool | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    meta = json.dumps(
-        {"captured_at": captured_at, "sha256": sha256_bytes(swagger_bytes)},
-        indent=2,
-        sort_keys=True,
-    ).encode("utf-8")
+    meta_obj: dict[str, Any] = {
+        "captured_at": captured_at,
+        "sha256": sha256_bytes(swagger_bytes),
+    }
+    if provenance is not None:
+        meta_obj.update(provenance_as_dict(provenance))
+    if health is not None:
+        meta_obj.update(health_as_dict(health))
+    if version_sources_agree is not None:
+        meta_obj["platform_api_version_sources_agree"] = version_sources_agree
+    meta = json.dumps(meta_obj, indent=2, sort_keys=True).encode("utf-8")
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("swagger.json", swagger_bytes)
         zf.writestr("metadata.json", meta)
@@ -278,8 +486,11 @@ def build_baseline_index(
     swagger_url: str,
     provider_dir: str,
     warnings: list[str],
+    provenance: SwaggerProvenance | None = None,
+    health: PlatformApiHealth | None = None,
+    version_sources_agree: bool | None = None,
 ) -> dict[str, Any]:
-    return {
+    index: dict[str, Any] = {
         "schema": "cxascode.platform_api_baseline.v2",
         "captured_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "swagger_url": swagger_url,
@@ -291,6 +502,13 @@ def build_baseline_index(
             key: contract_digest(body) for key, body in sorted(contracts.items())
         },
     }
+    if provenance is not None:
+        index.update(provenance_as_dict(provenance))
+    if health is not None:
+        index.update(health_as_dict(health))
+    if version_sources_agree is not None:
+        index["platform_api_version_sources_agree"] = version_sources_agree
+    return index
 
 
 def load_contracts_archive(path: Path) -> dict[str, dict[str, Any]]:
@@ -438,17 +656,67 @@ def write_json(path: Path, data: dict[str, Any]) -> None:
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def _swagger_unchanged(
+    prior: dict[str, Any] | None, swagger_sha: str, provenance: SwaggerProvenance
+) -> bool:
+    if prior is None or prior.get("swagger_sha256") != swagger_sha:
+        return False
+    prior_build = prior.get("platform_api_build_version")
+    if prior_build is None or provenance.build_version is None:
+        return True
+    try:
+        return int(prior_build) == provenance.build_version
+    except (TypeError, ValueError):
+        return True
+
+
+def _print_swagger_provenance(
+    provenance: SwaggerProvenance, health: PlatformApiHealth | None = None
+) -> None:
+    if provenance.build_version is not None:
+        deploy = provenance.deploy_time or provenance.last_modified or "unknown"
+        print(
+            f"Platform API build version: {provenance.build_version} "
+            f"(deployed {deploy})"
+        )
+    elif provenance.source_url:
+        print(f"Platform API swagger URL: {provenance.source_url}")
+    else:
+        print("Platform API build version: unavailable (no S3 metadata on response)")
+    if health and health.build_version is not None:
+        print(
+            f"Health/check Build-Version: {health.build_version}"
+            + (
+                f" (implementation {health.implementation_version})"
+                if health.implementation_version
+                else ""
+            )
+        )
+
+
 def run_monitor(args: argparse.Namespace) -> int:
     captured_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     state_path: Path = args.monitor_state
     prior = load_monitor_state(state_path)
 
-    swagger_bytes = fetch_swagger_bytes(args.swagger_url)
+    swagger_bytes, provenance = fetch_swagger_bytes_and_provenance(args.swagger_url)
     swagger_sha = sha256_bytes(swagger_bytes)
+    health = fetch_platform_api_health(args.health_check_url)
+    version_agree = platform_api_version_sources_agree(provenance, health)
+    for warning in version_source_warnings(provenance, health):
+        print(f"Warning: {warning}", file=sys.stderr)
     print(f"Platform API swagger sha256: {swagger_sha}")
+    _print_swagger_provenance(provenance, health)
 
     if args.swagger_zip:
-        write_swagger_zip(args.swagger_zip, swagger_bytes, captured_at=captured_at)
+        write_swagger_zip(
+            args.swagger_zip,
+            swagger_bytes,
+            captured_at=captured_at,
+            provenance=provenance,
+            health=health,
+            version_sources_agree=version_agree,
+        )
         print(f"Wrote swagger archive: {args.swagger_zip}")
 
     provider_release = args.provider_release or ""
@@ -475,7 +743,7 @@ def run_monitor(args: argparse.Namespace) -> int:
         print("Provider directory required on first monitor run.", file=sys.stderr)
         return 2
 
-    swagger_same = prior is not None and prior.get("swagger_sha256") == swagger_sha
+    swagger_same = _swagger_unchanged(prior, swagger_sha, provenance)
     # Inventory + harvest fingerprints are the source of truth; the release tag can bump
     # without apis.md changes (or we may record a new tag after the first fetch).
     provider_same = (
@@ -492,6 +760,9 @@ def run_monitor(args: argparse.Namespace) -> int:
             state_path,
             swagger_sha=swagger_sha,
             swagger_checked_at=captured_at,
+            provenance=provenance,
+            health=health,
+            version_sources_agree=version_agree,
             provider_release=provider_release,
             provider_inventory_sha=provider_inventory_sha,
             harvest_sha=harvest_sha,
@@ -540,6 +811,15 @@ def run_monitor(args: argparse.Namespace) -> int:
     lines.append(f"Baseline captured: {baseline_index.get('captured_at', 'unknown')}")
     lines.append(f"Live check time:   {captured_at}")
     lines.append(f"Provider release:  {provider_release}")
+    if provenance.build_version is not None:
+        lines.append(f"Platform API build: {provenance.build_version}")
+    if health.implementation_version:
+        lines.append(
+            f"Platform API implementation: {health.implementation_version}"
+        )
+    lines.extend(build_transition_report_lines(prior, provenance, health))
+    for warning in version_source_warnings(provenance, health):
+        lines.append(f"Version source warning: {warning}")
     lines.append(f"Endpoints watched: {len(baseline_index.get('digests', {}))}")
     if removed:
         lines.append("")
@@ -572,6 +852,9 @@ def run_monitor(args: argparse.Namespace) -> int:
         state_path,
         swagger_sha=swagger_sha,
         swagger_checked_at=captured_at,
+        provenance=provenance,
+        health=health,
+        version_sources_agree=version_agree,
         provider_release=provider_release,
         provider_inventory_sha=provider_inventory_sha,
         harvest_sha=harvest_sha,
@@ -587,21 +870,26 @@ def _write_monitor_state(
     *,
     swagger_sha: str,
     swagger_checked_at: str,
+    provenance: SwaggerProvenance,
+    health: PlatformApiHealth,
+    version_sources_agree: bool | None,
     provider_release: str,
     provider_inventory_sha: str,
     harvest_sha: str,
 ) -> None:
-    write_json(
-        path,
-        {
-            "schema": "cxascode.platform_api_monitor.v1",
-            "swagger_sha256": swagger_sha,
-            "swagger_checked_at": swagger_checked_at,
-            "provider_release_tag": provider_release,
-            "provider_inventory_sha256": provider_inventory_sha,
-            "harvest_fingerprint": harvest_sha,
-        },
-    )
+    state: dict[str, Any] = {
+        "schema": "cxascode.platform_api_monitor.v1",
+        "swagger_sha256": swagger_sha,
+        "swagger_checked_at": swagger_checked_at,
+        "provider_release_tag": provider_release,
+        "provider_inventory_sha256": provider_inventory_sha,
+        "harvest_fingerprint": harvest_sha,
+    }
+    state.update(provenance_as_dict(provenance))
+    state.update(health_as_dict(health))
+    if version_sources_agree is not None:
+        state["platform_api_version_sources_agree"] = version_sources_agree
+    write_json(path, state)
 
 
 def main() -> int:
@@ -672,6 +960,11 @@ def main() -> int:
         help="Platform API swagger URL",
     )
     parser.add_argument(
+        "--health-check-url",
+        default=HEALTH_CHECK_URL,
+        help="Platform API health/check URL (Build-Version cross-check)",
+    )
+    parser.add_argument(
         "--write-baseline",
         action="store_true",
         help="Write baseline from current swagger (initialize or refresh)",
@@ -703,7 +996,13 @@ def main() -> int:
         return 2
 
     print(f"Harvested {len(endpoints)} consumed endpoints from provider apis.md")
-    swagger = fetch_swagger(args.swagger_url)
+    swagger_bytes, provenance = fetch_swagger_bytes_and_provenance(args.swagger_url)
+    health = fetch_platform_api_health(args.health_check_url)
+    version_agree = platform_api_version_sources_agree(provenance, health)
+    for warning in version_source_warnings(provenance, health):
+        print(f"Warning: {warning}", file=sys.stderr)
+    _print_swagger_provenance(provenance, health)
+    swagger = json.loads(swagger_bytes)
     contracts, warnings = build_contracts(swagger, endpoints)
     print(f"Built contracts for {len(contracts)} swagger operations")
     if warnings:
@@ -718,6 +1017,9 @@ def main() -> int:
         swagger_url=args.swagger_url,
         provider_dir=str(args.provider_dir),
         warnings=warnings,
+        provenance=provenance,
+        health=health,
+        version_sources_agree=version_agree,
     )
 
     if args.write_baseline:
