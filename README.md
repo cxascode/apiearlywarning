@@ -6,11 +6,20 @@ This repo runs a **daily GitHub Actions check**: did production change in a way 
 
 It’s a maintainer tripwire, not a substitute for release notes or provider upgrades.
 
-## Why
+## Why API drift hurts CX as Code
 
-The public swagger is enormous; most edits don’t touch Terraform. We only watch endpoints harvested from the provider’s `apis.md` files (under `examples/`), strip cosmetic swagger noise, and diff real contract shape: parameters, bodies, types, required fields.
+CX as Code is Terraform talking to Genesys through the official provider, which is built on the Platform API Go SDK. Users pin a **provider version** in their stacks; they do not pin a Genesys API build id. When production moves first, you get a gap:
 
-We also fingerprint the **latest provider release** so new `apis.md` lines can join the watch list without false alarms. We don’t diff the whole spec or copy Genesys’s SDK rules (optional query param = SDK major). That pipeline is for client libraries; this one is for **HTTP risk on consumed routes**.
+- **Applies and reads start failing** — required fields, renamed properties, stricter validation, or removed operations show up as 4xx errors on resources the provider already manages.
+- **Plans look fine until they aren’t** — HCL can be unchanged while the live contract shifted; failures appear on the next create, update, or read during refresh.
+- **Upgrades become guesswork** — without a precise diff on *your* consumed routes, teams discover breakage from issues, not from a daily signal ahead of provider releases.
+- **Provider releases lag** — a fix usually means a new provider (and SDK) cut that encodes the new contract; early notice buys time to test, patch, or communicate.
+
+Genesys can add API surface without breaking you; this check only fires when something changed on a route the provider already documents as in use.
+
+## What we compare (and ignore)
+
+The public swagger is huge; we only watch `apis.md` harvest under the provider’s `examples/`, strip cosmetic swagger noise, and diff parameters, bodies, types, and required fields. We fingerprint the **latest provider release** so new documented endpoints join the watch list cleanly. We don’t mirror full-spec or SDK semver diff rules—that’s for client libraries, not Terraform HTTP behavior.
 
 ## Each day (14:00 UTC)
 
