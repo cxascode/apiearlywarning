@@ -1,100 +1,81 @@
 # API Early Warning (CX as Code)
 
-Genesys Cloud’s [Platform API](https://developer.genesys.cloud/) changes frequently: new resources, new fields, and occasional contract shifts on existing operations. The [terraform-provider-genesyscloud](https://github.com/MyPureCloud/terraform-provider-genesyscloud) only covers a subset of that surface, documented in per-resource `apis.md` files and implemented via the Go SDK. Provider releases trail live production API deployments.
+Production [Genesys Cloud Platform API](https://developer.genesys.cloud/) changes all the time. New endpoints appear, models gain fields, and occasionally something shifts in a way that can break callers. The [terraform-provider-genesyscloud](https://github.com/MyPureCloud/terraform-provider-genesyscloud) only touches part of that surface—what the maintainers have wired up and listed in each resource’s `apis.md`. Provider releases also ship on their own schedule, usually after the API has already moved.
 
-This repository runs a **daily automated watch** on production swagger and the **latest provider release**, and **fails** when the live API contract drifts on an endpoint the provider already documents as consumed—giving CX as Code maintainers an early signal before users hit runtime or upgrade surprises.
+API Early Warning is a small daily check in GitHub Actions. It answers a practical question: **did production change under any Platform API call that CX as Code already relies on?** If yes, the workflow fails and points you at what changed. If not, it finishes quietly and saves another swagger snapshot for the record.
 
-## Why we do this
+This is not a replacement for reading Genesys release notes or upgrading the provider. It is a tripwire aimed at people who maintain CX as Code—so surprises show up in CI before they show up in someone’s apply or in a customer environment.
 
-| Problem | What this repo does |
-|--------|----------------------|
-| Platform API deploys often (Genesys build ids like `11087` on the [versioning page](https://developer.genesys.cloud/platform/api/versioning)) | Detect when **production** swagger changes and record the build transition |
-| The public swagger is huge; most changes don’t affect Terraform | Diff only operations listed in the provider’s **`apis.md`** harvest |
-| Provider releases are periodic; `apis.md` grows on each release | Track the **latest GitHub release** inventory separately from swagger |
-| Docs-only swagger edits shouldn’t page people | Strip cosmetic fields before comparing contracts |
-| You need evidence, not just “something changed” | Keep daily swagger zips, build metadata, and field-level drift reports |
+## Why bother?
 
-We intentionally **do not** mirror the Genesys SDK pipeline: no full-spec diff, no “SDK versioning” rules (optional query params as major bumps), no `swaggerpreview` merge, and no preprocessed swagger used for codegen. Those tools optimize **client library semver**. This project optimizes **“will this break what CX as Code already calls over HTTP?”**
+Genesys publishes swagger often. Each production deploy gets a numeric build id (for example `11087`), the same ids you see on the [Platform API versioning](https://developer.genesys.cloud/platform/api/versioning) page. Most edits in that giant spec never touch Terraform. Documentation tweaks, new endpoints you do not use yet, and preview-only surface area should not wake anyone up.
 
-## Goals
+So we narrow the lens to what the provider already documents as consumed: every `GET /api/v2/...` style line in `apis.md` under the provider’s `examples/` tree. That list is the same inventory the provider’s tooling builds from real SDK usage. We compare live production swagger against a saved baseline **only for those operations**, and we ignore cosmetic differences (descriptions, `operationId`, and most vendor extensions).
 
-1. **Early warning** — Know within a day when production API contracts move under consumed endpoints.
-2. **Precision** — Alert only on watched endpoints and meaningful schema/parameter changes.
-3. **Traceability** — Tie each run to Genesys build version (S3 + health/check), swagger sha256, and provider release fingerprints.
-4. **Low noise on quiet days** — If nothing moved, fetch swagger for archival, update fingerprints, skip heavy analysis.
+We also watch the **latest provider release** on GitHub. When a new release adds `apis.md` lines, we can extend the baseline for newly documented endpoints without treating the whole world as new. We do not chase older provider versions—only what is current.
 
-## How it works (overview)
+Genesys’s own SDK repo diffs the **entire** swagger and bumps client library versions aggressively (for example, a new optional query parameter can be a breaking SDK change). That is the right model for generated clients. Our model is narrower: **HTTP contract risk for endpoints Terraform already calls.**
 
-Two independent fingerprints gate whether full contract analysis runs:
+## A normal day
 
-| Target | Speed | What we track |
-|--------|--------|----------------|
-| **Platform API swagger** | Changes often | Genesys **build version** (e.g. `11087`) plus SHA-256 of canonical `swagger.json` in `data/monitor_state.json` |
-| **CX as Code provider** | Release cadence | Latest GitHub **release** tag plus SHA-256 of all `apis.md` files in that release tarball |
+Once a day (14:00 UTC), plus whenever you run the workflow by hand:
 
-When **both** match the last run, the job fetches swagger (daily zip artifact), updates `monitor_state.json`, and **exits success** without contract analysis.
+1. Download today’s production swagger (the same URL the ecosystem uses: `api.mypurecloud.com/api/v2/docs/swagger`, which lands on S3 as `publicapi-v2-latest.json`).
+2. Read the Genesys build id from S3 metadata and cross-check it against `/api/v2/health/check`—the same `Build-Version` that appears in SDK release notes.
+3. Resolve the latest `terraform-provider-genesyscloud` release and fingerprint its `apis.md` files.
+4. Compare those fingerprints to what we stored last time in `data/monitor_state.json`.
 
-When either changes:
+If swagger **and** provider inventory are both unchanged, the job is done in seconds: archive swagger in a zip artifact, update fingerprints, exit green. No deep diff.
 
-- **Swagger only** — Diff watched contracts against the committed baseline (skip provider tarball download if inventory unchanged).
-- **New provider release** — Download that release’s source once, re-harvest `apis.md`, auto-extend the baseline for newly documented endpoints, then diff if swagger also changed.
+If either side moved, we run a real comparison: normalized request/response shapes and parameters for each watched endpoint. Removed operations or meaningful schema changes produce a human-readable report and a **failed** workflow. When the Genesys **build number** steps (say `11087` → `11088`), the report also calls that out, links to Developer Center compare, and checks that the previous build’s snapshot on S3 still matches what we recorded.
 
-Only the **latest** provider release matters.
+Quiet days stay quiet. Interesting days fail loud on purpose.
 
-### Build version identity
+## What counts as a change?
 
-Build numbers are **not** in `swagger.json` (`info.version` stays `v2`). Each run records the Genesys build from:
+We care about things that can break callers: parameters added or removed, required flags flipped, property types or enums shifting, models disappearing from an operation you already use. We resolve Swagger `$ref` chains so the comparison is about structure, not raw JSON noise.
 
-- S3 metadata on the swagger redirect (`x-amz-meta-pubapi-build-version`, etc.)
-- `Build-Version` from `GET /api/v2/health/check` (same source as SDK release notes)
+We do **not** monitor preview swagger, the full SDK preprocessing pipeline, or parts of the spec the provider has never listed in `apis.md`. A green run here does not mean “Genesys changed nothing anywhere”—only that consumed endpoints still match the baseline you accepted.
 
-We set `platform_api_version_sources_agree` when both match; a mismatch prints a warning. Historical snapshots live on S3 as `publicapi-v2-<build>.json`. When the build increments, the drift report includes a **11087 → 11088** section, a link to Developer Center compare, and verification that the prior build’s S3 object matches the last recorded swagger sha256.
+## When GitHub turns red
 
-### What we watch
+Read the workflow log. If analysis ran, there is a `reports/latest-drift.txt` artifact with endpoint-level detail.
 
-The harvest list is every `METHOD /api/v2/...` line in the provider’s `apis.md` files under `examples/` (the inventory maintained by the provider’s `apidocs` tool from proxy/SDK usage). Changes elsewhere in public swagger are ignored.
+A failure means production diverged from the committed baseline on something CX as Code already consumes. Typical responses:
 
-For each watched operation we compare a **normalized contract**:
+- Investigate whether the provider or SDK needs an update for the new contract.
+- Compare with Genesys’s versioning page if the build id jumped.
+- Plan provider work; do **not** silence the alarm by refreshing the baseline until you have deliberately accepted the API change and shipped support.
 
-- HTTP parameters (name, location, required, schema/types)
-- Request and response body schemas (properties added/removed, required sets, type/format/enum changes)
-- Resolved Swagger 2.0 `#/definitions/` references
+To **accept** a new production contract after provider work (or a conscious decision that the drift is harmless), run the workflow manually with **Refresh baseline**, or locally use `--write-baseline`. That rewrites the saved contracts and resets fingerprints. Refreshing baseline without understanding the drift defeats the purpose of the check.
 
-Cosmetic fields (descriptions, `operationId`, most `x-inin-*` extensions) are stripped.
+Green and fast usually means “nothing moved since yesterday.” Green after analysis means something changed in swagger or provider inventory, but not on your watched endpoints—still worth a glance at logs if Genesys shipped a new build.
 
-## GitHub Actions
+## Automation details
 
-Workflow: [`.github/workflows/platform-api-drift.yml`](.github/workflows/platform-api-drift.yml)
+Workflow file: [`.github/workflows/platform-api-drift.yml`](.github/workflows/platform-api-drift.yml)
 
-| Trigger | Behavior |
-|--------|----------|
-| Daily cron (14:00 UTC) | Hash swagger + latest provider release; zip swagger every run; analyze only when fingerprints changed; **fail** on contract drift. |
-| `workflow_dispatch` | Same as daily (optional **force analysis**). |
-| `workflow_dispatch` + **Refresh baseline** | Fetch latest release, rewrite baseline from live swagger, reset monitor fingerprints. |
+- **Schedule:** daily cron.
+- **Manual run:** same as daily; you can enable **force analysis** to run the diff even when fingerprints match (useful for testing).
+- **Refresh baseline:** manual only, after you mean to adopt the current API picture.
 
-**Artifacts:** `platform-api-swagger-<run_id>` → `platform-api-swagger-YYYYMMDD.zip` (`swagger.json` + `metadata.json`: sha256, capture time, S3 and health/check metadata). Repository artifact retention may cap below 400 days.
+Each run can upload `platform-api-swagger-YYYYMMDD.zip` (swagger plus metadata: sha256, capture time, build version from S3 and health check). Scheduled success may commit updates under `data/` when fingerprints or auto-extended baselines change.
 
-Scheduled runs **commit** `data/monitor_state.json` (and baseline files when auto-extended for new `apis.md` endpoints).
+Build ids do not live inside `swagger.json` (`info.version` is always `v2`). We take them from S3 object metadata and health check, and store them in monitor state and artifact metadata.
 
-## When the job fails (and what to do)
+## Running it locally
 
-| Outcome | Meaning | Typical action |
-|--------|---------|----------------|
-| Green, fast finish | Swagger and provider inventory unchanged | None |
-| Green, analysis ran | Build or provider moved but **no** drift on consumed contracts | Review build transition in logs; optional Developer Center compare |
-| **Red** | Contract drift or removed endpoints on the harvest list | Read workflow log and `reports/latest-drift.txt`; fix provider/SDK or plan upgrade; use **Refresh baseline** only after you **accept** the new API and ship provider support |
-
-Exit code `1` = contract drift on a consumed endpoint. Exit code `0` = no drift (including “unchanged, skipped analysis”).
-
-## Local use
+Initialize or refresh the baseline after you accept API changes:
 
 ```bash
-# One-time or after accepting API changes
 python3 scripts/check_platform_api_drift.py \
   --provider-dir /path/to/terraform-provider-genesyscloud \
   --write-baseline
+```
 
-# Daily-style monitor (same as CI)
+Same path as CI for a monitor-style run:
+
+```bash
 python3 scripts/check_platform_api_drift.py \
   --monitor \
   --provider-release v1.89.0 \
@@ -103,14 +84,12 @@ python3 scripts/check_platform_api_drift.py \
   --auto-extend-harvest
 ```
 
-Optional: `--health-check-url` (defaults to production health/check), `--force-analysis`, `--swagger-url`.
+Exit code `1` means drift on a consumed endpoint; `0` means no drift (including “unchanged, skipped analysis”). Useful flags: `--force-analysis`, `--swagger-url`, `--health-check-url`.
 
-## Committed data
+## What’s in `data/`
 
-| File | Purpose |
-|------|---------|
-| `data/monitor_state.json` | Last swagger sha256, Genesys build version, health/check fields, provider release fingerprints |
-| `data/platform_api_baseline.json` | Digest index per watched endpoint (+ capture metadata) |
-| `data/platform_api_contracts.json.gz` | Normalized contracts for field-level diffs (~1 MB gzip) |
+- **`monitor_state.json`** — Last seen swagger hash, Genesys build version, health-check fields, and provider release fingerprints. This is what “yesterday” means for the daily compare.
+- **`platform_api_baseline.json`** — One digest per watched endpoint, plus capture metadata.
+- **`platform_api_contracts.json.gz`** — Full normalized contracts used to produce field-level diffs in reports.
 
-After you intentionally accept API changes and update the provider, run workflow **Refresh baseline** (or local `--write-baseline`) so committed baselines match production again.
+Those files are meant to be committed. The daily job updates monitor state when something changes; you refresh baselines only when you choose to.
